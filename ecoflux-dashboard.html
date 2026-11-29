@@ -273,20 +273,27 @@
 
 <div class="sr-only" id="liveAlert" aria-live="assertive"></div>
 
+<!-- Firebase SDK (Realtime Database) -->
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-database-compat.js"></script>
 <script>
 /* =====================================================================
    1. CONFIG
-   MODE 'simulation' → dummy data, synced between browser tabs (no backend)
-   MODE 'api'        → reads from a backend (SSE) and posts the confirmation
+   MODE 'firebase'   → realtime data from Firebase Realtime Database
+   MODE 'simulation' → local dummy data (no internet / no Firebase needed)
    ===================================================================== */
 const CONFIG = {
-  MODE: 'simulation',            // switch to 'api' once the backend is ready
-  API_BASE: '',                  // e.g. 'https://your-server.com'
-  ENDPOINTS: {
-    state:   '/api/state',       // GET  → full state (JSON)
-    events:  '/api/events',      // SSE  → pushes the latest state on every change
-    confirm: '/api/confirm'      // POST → officer confirms pickup, returns new state
+  MODE: 'firebase',              // 'firebase' | 'simulation'
+  FIREBASE: {
+    apiKey: "AIzaSyCo5iDYHENsbvzsjLxx1J6PdFUWZ_vdaxM",
+    authDomain: "trashcycle-b23d6.firebaseapp.com",
+    databaseURL: "https://trashcycle-b23d6-default-rtdb.asia-southeast1.firebasedatabase.app",
+    projectId: "trashcycle-b23d6",
+    storageBucket: "trashcycle-b23d6.firebasestorage.app",
+    messagingSenderId: "268754526325",
+    appId: "1:268754526325:web:158d91236a8d5ad8d8983c"
   },
+  DB_ROOT: 'trashcycle',         // path in the Realtime Database
   COLLECTED_DISPLAY_MS: 5000,    // how long "Picked Up" shows before returning to waiting
   HISTORY_LIMIT: 30,
   TIMEZONE: 'Asia/Jakarta',      // displayed as WIB
@@ -294,15 +301,23 @@ const CONFIG = {
 };
 
 /* =====================================================================
-   2. STATE & STORE
-   State shape (also the data contract for the backend):
-   {
-     status: 'waiting' | 'available' | 'collected',
-     updatedAt: ISO string,
-     notification: { time: ISO string } | null,
-     history: [ { id, type: 'delivered' | 'confirmed' | 'waiting', time } ]
-   }
-   Display texts live in the frontend, so the backend only sends types.
+   2. DATA CONTRACT (what lives in Firebase, and what the ESP32 must write)
+
+   /trashcycle
+     status:        "waiting" | "available" | "collected"
+     updatedAt:     server timestamp (ms)
+     notification:  { time: server timestamp (ms) }
+     history:       { <pushId>: { type: "delivered" | "confirmed" | "waiting", time: ms } }
+
+   When the ESP32 detects trash in the bin, it should do ONE multi-path update
+   (REST: PATCH https://<databaseURL>/.json) with:
+     {
+       "trashcycle/status": "available",
+       "trashcycle/updatedAt": {".sv": "timestamp"},
+       "trashcycle/notification/time": {".sv": "timestamp"},
+       "trashcycle/history/<unique-key>": { "type": "delivered", "time": {".sv": "timestamp"} }
+     }
+   The website does everything else (confirmation, return to waiting).
    ===================================================================== */
 const TEXT = {
   alert: 'Trash Cycle Alert! Trash has just been moved to the collection bin. Please arrange a pickup.',
@@ -319,6 +334,7 @@ const STATUS_INFO = {
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 const nowISO = () => new Date().toISOString();
 const entry = (type, time = nowISO()) => ({ id: uid(), type, time });
+const EMPTY_STATE = () => ({ status: 'waiting', updatedAt: null, notification: null, history: [] });
 
 function seedState() {
   const t = Date.now();
@@ -335,13 +351,13 @@ function seedState() {
 }
 
 const Store = {
-  state: seedState(),
+  state: EMPTY_STATE(),
   listeners: new Set(),
   subscribe(fn) { this.listeners.add(fn); fn(this.state); },
   set(next) { this.state = next; this.listeners.forEach(fn => fn(next)); }
 };
 
-/* Flow rules — used by the simulation adapter. A real backend just sends the finished state. */
+/* Flow rules — used by the local simulation adapter only. */
 const Flow = {
   deliver(s) {
     if (s.status === 'available') return s;
@@ -364,7 +380,107 @@ const Flow = {
 };
 
 /* =====================================================================
-   3. SIMULATION ADAPTER (dummy data + realtime across tabs)
+   3. FIREBASE ADAPTER (realtime, shared by every device)
+   ===================================================================== */
+function normalizeRemote(v) {
+  v = v || {};
+  const status = ['waiting', 'available', 'collected'].includes(v.status) ? v.status : 'waiting';
+  const history = Object.entries(v.history || {})
+    .map(([id, h]) => ({ id, type: h && h.type, time: h && h.time }))
+    .filter(h => TEXT[h.type] && h.time)
+    .sort((a, b) => b.time - a.time)
+    .slice(0, CONFIG.HISTORY_LIMIT);
+  return {
+    status,
+    updatedAt: v.updatedAt || null,
+    notification: v.notification && v.notification.time ? { time: v.notification.time } : null,
+    history
+  };
+}
+
+const FirebaseAdapter = {
+  db: null, root: null, offset: 0, timer: null,
+
+  start() {
+    if (typeof firebase === 'undefined') {            // SDK could not be loaded (offline / blocked)
+      UI.setConnection('offline', 'System Offline');
+      return;
+    }
+    UI.setConnection('pending', 'Connecting…');
+    firebase.initializeApp(CONFIG.FIREBASE);
+    this.db = firebase.database();
+    this.root = this.db.ref(CONFIG.DB_ROOT);
+
+    this.db.ref('.info/serverTimeOffset').on('value', s => { this.offset = s.val() || 0; });
+    this.db.ref('.info/connected').on('value', s =>
+      s.val() ? UI.setConnection('online', 'System Online') : UI.setConnection('offline', 'System Offline'));
+
+    this.root.on('value', snap => {
+      Store.set(normalizeRemote(snap.val()));
+      this.scheduleReturn();
+    }, err => {
+      console.error('Firebase read failed:', err);
+      UI.setConnection('offline', 'System Offline');
+    });
+  },
+
+  now() { return Date.now() + this.offset; },
+  ts()  { return firebase.database.ServerValue.TIMESTAMP; },
+  fail(err) { console.error('Firebase write failed:', err); UI.setConnection('offline', 'System Offline'); },
+
+  // Officer pressed "Confirm Picked Up"
+  confirm() {
+    if (Store.state.status !== 'available') return;
+    const key = this.root.child('history').push().key;
+    this.root.child('status').transaction(
+      cur => (cur === 'available' ? 'collected' : undefined),      // only if still waiting for pickup
+      (err, committed) => {
+        if (err) return this.fail(err);
+        if (committed) this.root.update({
+          updatedAt: this.ts(),
+          ['history/' + key]: { type: 'confirmed', time: this.ts() }
+        }).catch(e => this.fail(e));
+      }
+    );
+  },
+
+  // After "Picked Up" has been shown for a few seconds, go back to waiting (only one device wins)
+  scheduleReturn() {
+    clearTimeout(this.timer);
+    const s = Store.state;
+    if (s.status !== 'collected') return;
+    const left = Math.max(0, CONFIG.COLLECTED_DISPLAY_MS - (this.now() - (Number(s.updatedAt) || 0)));
+    this.timer = setTimeout(() => this.backToWaiting(), left);
+  },
+  backToWaiting() {
+    const key = this.root.child('history').push().key;
+    this.root.child('status').transaction(
+      cur => (cur === 'collected' ? 'waiting' : undefined),
+      (err, committed) => {
+        if (err) return this.fail(err);
+        if (committed) this.root.update({
+          updatedAt: this.ts(),
+          ['history/' + key]: { type: 'waiting', time: this.ts() }
+        }).catch(e => this.fail(e));
+      }
+    );
+  },
+
+  // Test helpers (only reachable from the simulation panel, open the page with ?sim=1)
+  deliver() {
+    const key = this.root.child('history').push().key;
+    this.root.update({
+      status: 'available',
+      updatedAt: this.ts(),
+      'notification/time': this.ts(),
+      ['history/' + key]: { type: 'delivered', time: this.ts() }
+    }).catch(e => this.fail(e));
+  },
+  reset() { this.root.remove().catch(e => this.fail(e)); }
+};
+
+/* =====================================================================
+   4. SIMULATION ADAPTER (local dummy data, realtime across tabs)
    ===================================================================== */
 const SimulationAdapter = {
   channel: null, timer: null,
@@ -396,38 +512,12 @@ const SimulationAdapter = {
     const left = Math.max(0, CONFIG.COLLECTED_DISPLAY_MS - (Date.now() - new Date(s.updatedAt)));
     this.timer = setTimeout(() => this.commit(Flow.backToWaiting(Store.state)), left);
   },
-  deliver() { this.commit(Flow.deliver(Store.state)); },     // imitates the ESP32 report
+  deliver() { this.commit(Flow.deliver(Store.state)); },
   confirm() { this.commit(Flow.confirm(Store.state)); this.scheduleReturn(); },
   reset()   { clearTimeout(this.timer); this.commit(seedState()); }
 };
 
-/* =====================================================================
-   4. API ADAPTER (ready for a backend — NOT connected to anything yet)
-   The backend must provide: GET state, an SSE stream whose messages are
-   the JSON state, and a POST confirm that returns the updated state.
-   ===================================================================== */
-const ApiAdapter = {
-  es: null,
-  async start() {
-    UI.setConnection('pending', 'Connecting…');
-    try {
-      const res = await fetch(CONFIG.API_BASE + CONFIG.ENDPOINTS.state);
-      Store.set(await res.json());
-    } catch (e) { UI.setConnection('offline', 'System Offline'); }
-    this.es = new EventSource(CONFIG.API_BASE + CONFIG.ENDPOINTS.events);
-    this.es.onopen = () => UI.setConnection('online', 'System Online');
-    this.es.onerror = () => UI.setConnection('offline', 'System Offline');
-    this.es.onmessage = e => Store.set(JSON.parse(e.data));
-  },
-  async confirm() {
-    try {
-      const res = await fetch(CONFIG.API_BASE + CONFIG.ENDPOINTS.confirm, { method: 'POST' });
-      if (res.ok) Store.set(await res.json());
-    } catch (e) { UI.setConnection('offline', 'System Offline'); }
-  }
-};
-
-const Adapter = CONFIG.MODE === 'api' ? ApiAdapter : SimulationAdapter;
+const Adapter = CONFIG.MODE === 'simulation' ? SimulationAdapter : FirebaseAdapter;
 
 /* =====================================================================
    5. UI
@@ -491,10 +581,16 @@ document.body.classList.add('has-logo', 'has-mascot');
 Store.subscribe(s => UI.render(s));
 $('confirmBtn').addEventListener('click', () => Adapter.confirm());
 
-if (CONFIG.MODE === 'simulation') {
+// Simulation panel: always visible in simulation mode; in Firebase mode only with ?sim=1 (for testing)
+const showSim = CONFIG.MODE === 'simulation' || new URLSearchParams(location.search).get('sim') === '1';
+if (showSim) {
   $('simPanel').hidden = false;
-  $('simDeliver').addEventListener('click', () => SimulationAdapter.deliver());
-  $('simReset').addEventListener('click', () => SimulationAdapter.reset());
+  if (CONFIG.MODE !== 'simulation') {
+    $('simPanel').querySelector('span').textContent =
+      'Writes test data to Firebase exactly like the ESP32 would. Visible only with ?sim=1 in the address.';
+  }
+  $('simDeliver').addEventListener('click', () => Adapter.deliver());
+  $('simReset').addEventListener('click', () => Adapter.reset());
 }
 
 Adapter.start();
