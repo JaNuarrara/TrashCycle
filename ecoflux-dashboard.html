@@ -133,13 +133,6 @@
   .confirm:focus-visible { outline: 4px solid #2b7f7c55; outline-offset: 3px; }
   .d-clover-btn { right: -1.2%; top: -22%; width: clamp(44px, 6.2vw, 90px); transform: rotate(-8deg); z-index: 3; }
 
-  /* ---------- Simulation panel (testing only) ---------- */
-  .sim { margin-top: 34px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 14px 20px; border-radius: 22px; border: 1.5px dashed rgba(43,127,124,.45); background: rgba(255,255,255,.35); font-size: 13px; color: var(--teal); }
-  .sim b { text-transform: uppercase; letter-spacing: .08em; font-size: 12px; }
-  .sim span { flex: 1 1 200px; opacity: .85; }
-  .sim button { font: inherit; font-weight: 600; font-size: 13px; cursor: pointer; border-radius: 999px; padding: 9px 16px; border: 1.5px solid var(--teal); background: transparent; color: var(--teal); }
-  .sim button:hover { background: var(--teal); color: #fff; }
-  .sim button.plain { border-color: transparent; opacity: .8; }
 
   @media (max-width: 720px) {
     .cards { grid-template-columns: 1fr; }
@@ -262,13 +255,6 @@
     <svg class="deco d-clover-btn" viewBox="0 0 100 100" aria-hidden="true"><use href="#clover"/></svg>
   </div>
 
-  <!-- Simulation panel — only visible in simulation mode, remove or hide before going live -->
-  <div class="sim" id="simPanel" hidden>
-    <b>Simulation Panel</b>
-    <span>Stands in for the ESP32 while testing. Open this page in two tabs to see realtime updates.</span>
-    <button id="simDeliver" type="button">Simulate: Trash Enters Bin</button>
-    <button id="simReset" type="button" class="plain">Reset Data</button>
-  </div>
 </main>
 
 <div class="sr-only" id="liveAlert" aria-live="assertive"></div>
@@ -466,17 +452,6 @@ const FirebaseAdapter = {
     );
   },
 
-  // Test helpers (only reachable from the simulation panel, open the page with ?sim=1)
-  deliver() {
-    const key = this.root.child('history').push().key;
-    this.root.update({
-      status: 'available',
-      updatedAt: this.ts(),
-      'notification/time': this.ts(),
-      ['history/' + key]: { type: 'delivered', time: this.ts() }
-    }).catch(e => this.fail(e));
-  },
-  reset() { this.root.remove().catch(e => this.fail(e)); }
 };
 
 /* =====================================================================
@@ -581,17 +556,6 @@ document.body.classList.add('has-logo', 'has-mascot');
 Store.subscribe(s => UI.render(s));
 $('confirmBtn').addEventListener('click', () => Adapter.confirm());
 
-// Simulation panel: always visible in simulation mode; in Firebase mode only with ?sim=1 (for testing)
-const showSim = CONFIG.MODE === 'simulation' || new URLSearchParams(location.search).get('sim') === '1';
-if (showSim) {
-  $('simPanel').hidden = false;
-  if (CONFIG.MODE !== 'simulation') {
-    $('simPanel').querySelector('span').textContent =
-      'Writes test data to Firebase exactly like the ESP32 would. Visible only with ?sim=1 in the address.';
-  }
-  $('simDeliver').addEventListener('click', () => Adapter.deliver());
-  $('simReset').addEventListener('click', () => Adapter.reset());
-}
 
 Adapter.start();
 </script>
